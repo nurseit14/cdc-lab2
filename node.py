@@ -1,4 +1,4 @@
-"""One node of the cluster: a chat ordered by logical clocks and a replicated store.
+"""One node of the cluster: a chat ordered by logical clocks, a replicated store and a snapshot.
 
 Everything a node sends to another node goes through one Link per peer. A link sends one message
 at a time and repeats it until the peer confirms it, so messages arrive in the order they were
@@ -10,6 +10,7 @@ import queue
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -154,7 +155,48 @@ def on_kv(sender, data):
     add_version(data["key"], data["version"])
 
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+# ------------------------------------------------------------------ Part 6: Chandy-Lamport snapshot
+
+balance = 1000
+snapshots = {}                                  # id -> {"balance", "in_flight", "open"}
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        balance -= amount
+        links[to].send("money", amount)
+
+
+def on_money(sender, amount):
+    global balance
+    balance += amount
+    for s in snapshots.values():
+        if sender in s["open"]:                 # sent before the marker: it was in flight
+            s["in_flight"][sender].append(amount)
+
+
+def record(sid):
+    """Save the own state, then send a marker on every link before anything else is sent there."""
+    snapshots[sid] = {"balance": balance, "in_flight": {node: [] for node in links},
+                      "open": set(links)}       # links on which the marker has not arrived yet
+    broadcast("marker", sid)
+
+
+def start_snapshot():
+    sid = uuid.uuid4().hex
+    with lock:
+        record(sid)
+    return sid
+
+
+def on_marker(sender, sid):
+    if sid not in snapshots:
+        record(sid)
+    snapshots[sid]["open"].discard(sender)      # everything sent before the marker has arrived
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 # ------------------------------------------------------------------ HTTP API
@@ -181,6 +223,14 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path == "/balance":
+            return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            with lock:
+                s = snapshots.get(self.path.removeprefix("/snapshot/"))
+                answer = s and {"done": not s["open"], "balance": s["balance"],
+                                "in_flight": {node: list(x) for node, x in s["in_flight"].items()}}
+            return self.reply(200, answer) if answer else self.reply(404, {"error": "unknown snapshot"})
         if self.path.startswith("/kv/"):
             with lock:
                 versions = list(store.get(self.key(), []))
@@ -195,6 +245,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/say":
             say(body["text"])
             return self.reply(200, {})
+        if self.path == "/transfer":
+            if body["to"] not in links or body["amount"] <= 0:
+                return self.reply(400, {"error": "unknown node or wrong amount"})
+            transfer(body["to"], body["amount"])
+            return self.reply(200, {})
+        if self.path == "/snapshot":
+            return self.reply(200, {"id": start_snapshot()})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
