@@ -1,4 +1,4 @@
-"""One node of the cluster: a chat ordered by logical clocks.
+"""One node of the cluster: a chat ordered by logical clocks and a replicated store.
 
 Everything a node sends to another node goes through one Link per peer. A link sends one message
 at a time and repeats it until the peer confirms it, so messages arrive in the order they were
@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
@@ -120,7 +121,40 @@ def show(message):
     log.append(message)
 
 
-HANDLERS = {"chat": on_chat}
+# ------------------------------------------------------------------ Part 4: replicated store
+
+store = {}                                      # key -> list of versions {"value", "vc"}
+own_counter = {}                                # key -> last counter this node used for the key
+
+
+def covers(x, y):
+    """True if clock x is equal to clock y or after it."""
+    return all(x.get(node, 0) >= n for node, n in y.items())
+
+
+def add_version(key, version):
+    """Keep a version unless another one is after it. Concurrent versions stay side by side."""
+    versions = store.get(key, [])
+    if any(covers(old["vc"], version["vc"]) for old in versions):
+        return                                  # old news or a copy of what is already here
+    store[key] = [old for old in versions if not covers(version["vc"], old["vc"])] + [version]
+
+
+def put(key, value, context):
+    with lock:
+        # The context may be older than this node's last write, so remember the counter separately.
+        n = max(own_counter.get(key, 0), context.get(NODE_ID, 0)) + 1
+        own_counter[key] = n
+        version = {"value": value, "vc": {**context, NODE_ID: n}}
+        add_version(key, version)
+        broadcast("kv", {"key": key, "version": version})
+
+
+def on_kv(sender, data):
+    add_version(data["key"], data["version"])
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv}
 
 
 # ------------------------------------------------------------------ HTTP API
@@ -137,6 +171,9 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def key(self):
+        return unquote(self.path.removeprefix("/kv/"))
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
@@ -144,6 +181,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(self.key(), []))
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -157,6 +198,10 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
+        body = self.body()
+        if self.path.startswith("/kv/"):
+            put(self.key(), body["value"], body.get("context") or {})
+            return self.reply(200, {})
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
