@@ -4,6 +4,7 @@ Everything a node sends to another node goes through one Link per peer. A link s
 at a time and repeats it until the peer confirms it, so messages arrive in the order they were
 sent (FIFO) and nothing is lost while the network is cut. One lock protects all data of the node.
 """
+import http.client
 import json
 import os
 import queue
@@ -47,7 +48,7 @@ class Link(threading.Thread):
         try:
             with urllib.request.urlopen(request, timeout=1) as answer:
                 return answer.status == 200
-        except OSError:                         # refused, timeout, HTTP error: try again
+        except (OSError, http.client.HTTPException):    # refused, timeout, broken answer: try again
             return False
 
 
