@@ -26,4 +26,9 @@ must arrive before that marker. The cost is speed, because a link carries one me
 
 **One bug I had, how I found it, and a link to the commit that fixed it:**
 
-TODO
+A broken HTTP answer from a peer stopped the sending thread for that peer. `deliver` caught only `OSError`, but
+Python raises `http.client.BadStatusLine` for a broken answer, and that is not an `OSError`. The thread died without
+stopping the node, so later messages stayed in the queue forever. The tests did not show it, because a cut network
+gives timeouts, not broken answers. It was found while reviewing `deliver`, and confirmed with a small fake peer that
+answered `garbage` once: the peer got 1 request and the thread was dead. After the fix the message is sent again and
+everything arrives. Fix: [754810f](https://github.com/nurseit14/cdc-lab2/commit/754810f31817238665ad394aec472bab2573af7c)
